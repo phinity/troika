@@ -9,6 +9,8 @@ import bidiFactory from 'bidi-js'
 const CONFIG = {
   defaultFontURL: null,
   unicodeFontsURL: null,
+  woff2DecoderURL: null,
+  onFontError: null,
   sdfGlyphSize: 64,
   sdfMargin: 1 / 16,
   sdfExponent: 9,
@@ -17,6 +19,8 @@ const CONFIG = {
 }
 const tempColor = /*#__PURE__*/new Color()
 let hasRequested = false
+// Font URLs already passed to CONFIG.onFontError
+const reportedFontErrors = new Set()
 
 function now() {
   return (self.performance || Date).now()
@@ -24,7 +28,8 @@ function now() {
 
 /**
  * Customizes the text builder configuration. This must be called prior to the first font processing
- * request, and applies to all fonts.
+ * request, and applies to all fonts; only woff2DecoderURL, onFontError and unicodeFontsURL can change
+ * after that.
  *
  * @param {String} config.defaultFontURL - The URL of the default font to use for text processing
  *                 requests, in case none is specified or the specifiede font fails to load or parse.
@@ -33,6 +38,15 @@ function now() {
  *                 data and font files, if you don't want to use the default CDN. See
  *                 https://github.com/lojjic/unicode-font-resolver for details. It can also be
  *                 configured per text instance, but this lets you do it once globally.
+ * @param {String} config.woff2DecoderURL - Enables .woff2 fonts: the URL of a classic script that defines
+ *                 `self.TroikaWOFF2Decoder`, a function taking a WOFF2 file's bytes (Uint8Array) and
+ *                 returning the font's TTF/OTF bytes (Uint8Array or ArrayBuffer, or a Promise of one).
+ *                 It's loaded (with importScripts in the worker) only when a WOFF2 file is first parsed.
+ *                 Without it, WOFF2 fonts fail to load and fall back like any font that fails.
+ *                 Can be a list of URLs, tried in order until one loads.
+ * @param {Function} config.onFontError - Called on the main thread with the URL of each font (once per
+ *                 URL) that failed to load or parse when a font stack skipped it, e.g. to stop putting
+ *                 a missing font host first in later stacks.
  * @param {Number} config.sdfGlyphSize - The default size of each glyph's SDF (signed distance field)
  *                 texture used for rendering. Must be a power-of-two number, and applies to all fonts,
  *                 but note that this can also be overridden per call to `getTextRenderInfo()`.
@@ -56,11 +70,18 @@ function now() {
  */
 function configureTextBuilder(config) {
   if (hasRequested) {
-    console.warn('configureTextBuilder called after first font request; will be ignored.')
+    // Read per request, so they can still change (e.g. a new host for the WOFF2 decoder)
+    const ignored = []
+    for (const key in config) {
+      if (RUNTIME_CONFIG.indexOf(key) >= 0) CONFIG[key] = config[key]
+      else ignored.push(key)
+    }
+    if (ignored.length) console.warn(`configureTextBuilder called after first font request; ${ignored.join(', ')} will be ignored.`)
   } else {
     assign(CONFIG, config)
   }
 }
+const RUNTIME_CONFIG = ['woff2DecoderURL', 'onFontError', 'unicodeFontsURL']
 
 /**
  * Repository for all font SDF atlas textures and their glyph mappings. There is a separate atlas for
@@ -78,6 +99,8 @@ function configureTextBuilder(config) {
  *   }
  */
 const atlases = Object.create(null)
+// Atlas of each SDF texture (uploadSDFTextureRows)
+const atlasByTexture = new WeakMap()
 
 /**
  * @typedef {object} TroikaTextRenderInfo - Format of the result from `getTextRenderInfo`.
@@ -125,16 +148,17 @@ function getTextRenderInfo(args, callback) {
   args = assign({}, args)
   const totalStart = now()
 
-  // Convert relative URL to absolute so it can be resolved in the worker, and add fallbacks.
-  // In the future we'll allow args.font to be a list with unicode ranges too.
+  // Convert relative URLs to absolute so they can be resolved in the worker, and add fallbacks.
+  // args.font is a URL or a font stack (see normalizeFontStack).
   const { defaultFontURL } = CONFIG
   const fonts = [];
   if (defaultFontURL) {
     fonts.push({label: 'system', src: toAbsoluteURL(defaultFontURL)})
   }
-  // add default font
-  if (args.font) {
-    fonts.push({label: 'default', src: toAbsoluteURL(args.font)})
+  // add default font stack
+  const defaultStack = args.font ? normalizeFontStack(args.font) : null
+  if (defaultStack) {
+    defaultStack.forEach(def => fonts.push({label: 'default', src: def.src, unicodeRange: def.unicodeRange, variations: def.variations, features: def.features, metrics: def.metrics}))
   }
 
   // Normalize text to a string
@@ -146,6 +170,7 @@ function getTextRenderInfo(args, callback) {
 
   args.sdfGlyphSize = args.sdfGlyphSize || CONFIG.sdfGlyphSize
   args.unicodeFontsURL = args.unicodeFontsURL || CONFIG.unicodeFontsURL
+  args.woff2DecoderURL = CONFIG.woff2DecoderURL && [].concat(CONFIG.woff2DecoderURL).map(toAbsoluteURL)
 
   // Handle styleRanges colors, fonts,
   // Consolidated logic into one args.styleRanges[] loop, for preformance
@@ -158,7 +183,7 @@ function getTextRenderInfo(args, callback) {
       // A null entry (e.g. `10: null`) resets all style properties at that index
       // NOTE maintain full list of style properties to ensure null resets properly
       if (styles === null) {
-        styles = { color: null, font: null, size: null, valign: null }
+        styles = { color: null, font: null, size: null, valign: null, letterSpacing: null }
         args.styleRanges[start] = styles;
       }
       if (styles.color !== undefined && styles.color !== null) {
@@ -175,16 +200,18 @@ function getTextRenderInfo(args, callback) {
 
       // Push new font if styles font is not found
       if (styles.font) {
-        // Update styleRanges[].font with absolute path, for fontResolver
-        const absoluteFont = toAbsoluteURL(styles.font);
-        args.styleRanges[start].font = absoluteFont;
-        if (fonts.map(f => f.src).indexOf(absoluteFont) === -1) {
-          fonts.push({label: 'style', src: absoluteFont})
-        }
+        // Update styleRanges[].font with absolute path(s), for fontResolver
+        const stack = normalizeFontStack(styles.font)
+        args.styleRanges[start].font = typeof styles.font === 'string' ? stack[0].src : stack;
+        stack.forEach(def => {
+          if (!fonts.some(f => f.src === def.src)) {
+            fonts.push({label: 'style', src: def.src})
+          }
+        })
       }
       // support returning to default font
-      else if (styles.font === null && args.font) {
-        args.styleRanges[start].font = toAbsoluteURL(args.font);
+      else if (styles.font === null && defaultStack) {
+        args.styleRanges[start].font = typeof args.font === 'string' ? defaultStack[0].src : defaultStack;
       }
 
       // Extract per-character font size overrides into sizeRanges for the Typesetter.
@@ -198,6 +225,20 @@ function getTextRenderInfo(args, callback) {
       } else if (styles.size === null) {
         if (!args.sizeRanges) args.sizeRanges = {}
         args.sizeRanges[start] = args.fontSize
+      }
+
+      // Extract per-character letter spacing overrides (em, like Text.letterSpacing) into
+      // letterSpacingRanges. null resets to the global letterSpacing at that index.
+      if (styles.letterSpacing !== undefined) {
+        if (!args.letterSpacingRanges) args.letterSpacingRanges = {}
+        args.letterSpacingRanges[start] = styles.letterSpacing === null ? (args.letterSpacing || 0) : +styles.letterSpacing || 0
+      }
+
+      // Extract inline boxes starting at this index ({ end, before, after, clone }, px) into
+      // inlineBoxes (see Typesetter InlineBox)
+      if (styles.boxes) {
+        if (!args.inlineBoxes) args.inlineBoxes = []
+        for (const box of styles.boxes) args.inlineBoxes.push({ ...box, start: +start })
       }
 
       // Extract per-character vertical alignment overrides into valignRanges.
@@ -236,9 +277,13 @@ function getTextRenderInfo(args, callback) {
         LinearFilter
       ),
       contextLost: false,
-      glyphsByFont: new Map()
+      glyphsByFont: new Map(),
+      // Canvas rows (WebGL, bottom-up) [dirtyTop, dirtyBottom) written since the texture was last uploaded
+      dirtyTop: Infinity,
+      dirtyBottom: 0
     }
     atlas.sdfTexture.generateMipmaps = false
+    atlasByTexture.set(atlas.sdfTexture, atlas)
     initContextLossHandling(atlas)
   }
 
@@ -248,6 +293,15 @@ function getTextRenderInfo(args, callback) {
   const typeset = CONFIG.useWorker ? typesetInWorker : typesetOnMainThread
   typeset(args).then(result => {
     const {glyphIds, glyphFontIndices, fontData, glyphPositions, fontSize, glyphFontSizeMultipliers, timings} = result
+    const {onFontError} = CONFIG
+    if (onFontError && result.failedFonts) {
+      result.failedFonts.forEach(src => {
+        if (!reportedFontErrors.has(src)) {
+          reportedFontErrors.add(src)
+          onFontError(src)
+        }
+      })
+    }
     const neededSDFs = []
     const glyphBounds = new Float32Array(glyphIds.length * 4)
     let boundsIdx = 0
@@ -314,7 +368,8 @@ function getTextRenderInfo(args, callback) {
     const currentHeight = sdfCanvas.height
     const neededRows = Math.ceil(atlas.glyphCount / glyphsPerRow)
     const neededHeight = Math.pow(2, Math.ceil(Math.log2(neededRows * sdfGlyphSize)))
-    if (neededHeight > currentHeight) {
+    const resized = neededHeight > currentHeight
+    if (resized) {
       // Since resizing the canvas clears its render buffer, it needs special handling to copy the old contents over
       console.info(`Increasing SDF texture size ${currentHeight}->${neededHeight}`)
       resizeWebGLCanvasWithoutClearing(sdfCanvas, textureWidth, neededHeight)
@@ -329,7 +384,19 @@ function getTextRenderInfo(args, callback) {
     )).then(() => {
       if (neededSDFs.length && !atlas.contextLost) {
         safariPre15Workaround(atlas)
-        sdfTexture.needsUpdate = true
+        // Only the rows with new glyphs are uploaded (uploadSDFTextureRows, just before the
+        // text renders): re-uploading the whole atlas canvas costs more the bigger it grows.
+        // A new or resized texture, or Safari's data texture, is uploaded whole.
+        if (resized || sdfTexture.isDataTexture) {
+          sdfTexture.needsUpdate = true
+        } else {
+          const glyphsPerRowSquares = textureWidth / sdfGlyphSize
+          neededSDFs.forEach(({atlasIndex}) => {
+            const top = Math.floor(Math.floor(atlasIndex / 4) / glyphsPerRowSquares) * sdfGlyphSize
+            atlas.dirtyTop = Math.min(atlas.dirtyTop, top)
+            atlas.dirtyBottom = Math.max(atlas.dirtyBottom, top + sdfGlyphSize)
+          })
+        }
       }
       timings.sdfTotal = now() - sdfStart
       timings.total = now() - totalStart
@@ -469,6 +536,61 @@ function assign(toObj, fromObj) {
 
 // Utility for making URLs absolute
 let linkEl
+const fontStackCache = new WeakMap()
+const unicodeRangeCache = new Map()
+
+/**
+ * Normalizes a font source to a font stack for the worker: `[{src, unicodeRange?}]` with
+ * absolute URLs and parsed ranges. The source is a URL, or an array in priority order (first
+ * entry covering a character renders it, like a CSS font-family / unicode-range stack) of
+ * URLs or `{src, unicodeRange, variations}` objects; `src` may list one font at several URLs, tried in
+ * order until one loads (like a CSS @font-face src list); `unicodeRange` takes CSS syntax ("U+0000-00FF, U+0131")
+ * or `[[start, end], ...]`; `variations` sets a variable font's axes (`{wght: 650}`); `features` OpenType
+ * features over the defaults (`{liga: 0, ss01: 1}`, CSS font-feature-settings semantics). Array results
+ * are cached by identity; a normalized stack normalizes to itself.
+ * @param {string|Array<string|{src:string|Array<string>, unicodeRange?:string|Array<Array<number>>, variations?:Object<string, number>, features?:Object<string, number>}>} font
+ * @return {Array<{src:string|Array<string>, unicodeRange?:Array<Array<number>>, variations?:Object<string, number>, features?:Object<string, number>}>}
+ */
+function normalizeFontStack(font) {
+  if (typeof font === 'string') {
+    return [{ src: toAbsoluteURL(font) }]
+  }
+  let stack = fontStackCache.get(font)
+  if (!stack) {
+    stack = font.map(def => typeof def === 'string' ? { src: toAbsoluteURL(def) } : {
+      src: Array.isArray(def.src) ? def.src.map(toAbsoluteURL) : toAbsoluteURL(def.src),
+      unicodeRange: parseUnicodeRange(def.unicodeRange),
+      variations: def.variations,
+      features: def.features,
+      metrics: def.metrics
+    })
+    fontStackCache.set(font, stack)
+    fontStackCache.set(stack, stack)
+  }
+  return stack
+}
+
+function parseUnicodeRange(range) {
+  if (!range || typeof range !== 'string') {
+    return range || undefined
+  }
+  let parsed = unicodeRangeCache.get(range)
+  if (!parsed) {
+    parsed = []
+    range.split(',').forEach(part => {
+      const m = part.trim().match(/^u\+([0-9a-f?]+)(?:-([0-9a-f]+))?$/i)
+      if (m) {
+        // Wildcards ("U+4??") span every digit value
+        const start = parseInt(m[1].replace(/\?/g, '0'), 16)
+        const end = m[2] ? parseInt(m[2], 16) : parseInt(m[1].replace(/\?/g, 'f'), 16)
+        parsed.push([start, end])
+      }
+    })
+    unicodeRangeCache.set(range, parsed)
+  }
+  return parsed
+}
+
 function toAbsoluteURL(path) {
   if (!linkEl) {
     linkEl = typeof document === 'undefined' ? {} : document.createElement('a')
@@ -554,10 +676,51 @@ function dumpSDFTextures() {
   })
 }
 
+/**
+ * Uploads the rows of an SDF atlas texture that have new glyphs since its last upload (called
+ * by Text just before it renders). A sub-rectangle of the atlas canvas goes straight into the
+ * texture (WebGL2); anything else falls back to a full upload.
+ * @param {WebGLRenderer} renderer
+ * @param {Texture} sdfTexture
+ */
+function uploadSDFTextureRows(renderer, sdfTexture) {
+  const atlas = atlasByTexture.get(sdfTexture)
+  if (!atlas || atlas.dirtyBottom <= atlas.dirtyTop) return
+  const top = atlas.dirtyTop, bottom = atlas.dirtyBottom
+  atlas.dirtyTop = Infinity
+  atlas.dirtyBottom = 0
+  const gl = renderer.getContext()
+  const props = renderer.properties.get(sdfTexture)
+  // A full upload is already due (new or resized texture): it takes the whole canvas
+  if (sdfTexture.version > 0 && props.__version !== sdfTexture.version) return
+  if (typeof WebGL2RenderingContext === 'undefined' || !(gl instanceof WebGL2RenderingContext) || !props.__webglTexture) {
+    sdfTexture.needsUpdate = true
+    return
+  }
+  const canvas = atlas.sdfCanvas
+  const width = canvas.width, height = canvas.height
+  renderer.state.bindTexture(gl.TEXTURE_2D, props.__webglTexture)
+  // As three.js uploads it (WebGLTextures)
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, sdfTexture.flipY)
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, sdfTexture.premultiplyAlpha)
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, sdfTexture.unpackAlignment)
+  gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE)
+  // Glyph rows are the canvas's WebGL rows (bottom-up: the SDF generator's viewport, and the
+  // shader's UVs). Uploaded with flipY, texture row n is canvas WebGL row n, and the rows to skip
+  // count the same way (verified in Chrome against a full upload); without it, from the top.
+  const y = sdfTexture.flipY ? top : height - bottom
+  gl.pixelStorei(gl.UNPACK_ROW_LENGTH, width)
+  gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y)
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, width, bottom - top, gl.RGBA, gl.UNSIGNED_BYTE, canvas)
+  gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0)
+  gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0)
+}
+
 export {
   configureTextBuilder,
   getTextRenderInfo,
   preloadFont,
   typesetterWorkerModule,
-  dumpSDFTextures
+  dumpSDFTextures,
+  uploadSDFTextureRows
 }

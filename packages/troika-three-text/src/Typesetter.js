@@ -26,13 +26,29 @@
  * @property {AnchorYValue} [anchorY=0]
  * @property {boolean} [metricsOnly=false]
  * @property {string} [unicodeFontsURL]
+ * @property {string|Array<string>} [woff2DecoderURL]
  * @property {FontResolverResult} [preResolvedFonts]
  * @property {boolean} [includeCaretPositions=false]
  * @property {number} [chunkedBoundsSize=8192]
  * @property {{[rangeStartIndex]: number}} [colorRanges]
  * @property {{[rangeStartIndex]: {[index]: any}}} [styleRanges]
  * @property {{[rangeStartIndex]: number}} [sizeRanges] per-character fontSize overrides extracted from styleRanges
+ * @property {{[rangeStartIndex]: number}} [letterSpacingRanges] per-character letterSpacing overrides extracted from styleRanges
  * @property {{[rangeStartIndex]: number|null}} [valignRanges] per-character vertical alignment overrides extracted from styleRanges
+ * @property {InlineBox[]} [inlineBoxes] inline boxes with horizontal space, extracted from styleRanges[].boxes
+ */
+
+/**
+ * An inline box's horizontal margin + border + padding, laid out as CSS does: `before` ahead of its
+ * first character, `after` ahead of the character after it. With `clone` (box-decoration-break:
+ * clone) every line fragment gets both, so a line break inside the box adds `after` to the end of
+ * the line and `before` to the start of the next.
+ * @typedef {object} InlineBox
+ * @property {number} start index of its first character
+ * @property {number} end index after its last character
+ * @property {number} [before=0]
+ * @property {number} [after=0]
+ * @property {boolean} [clone=false]
  */
 
 /**
@@ -42,6 +58,7 @@
  * @property {Float32Array} glyphPositions x,y of each glyph's origin in layout
  * @property {{[font]: {[glyphId]: {path: string, pathBounds: number[]}}}} glyphData data about each glyph appearing in the text
  * @property {TypesetFontData[]} fontData data about each font used in the text
+ * @property {string[]} [failedFonts] URLs of font stack entries skipped because they failed to load or parse
  * @property {Float32Array} [caretPositions] startX,endX,bottomY caret positions for each char
  * @property {Uint8Array} [glyphColors] color for each glyph, if color ranges supplied
  * @property {Float32Array} [glyphFontSizeMultipliers] fontSizeMult per glyph derived from sizeRanges, null if unused
@@ -107,31 +124,44 @@ export function createTypesetter(resolveFonts, bidi) {
 
   // Incomplete set of characters that allow line breaking after them
   // In the future we may consider a full Unicode line breaking algorithm impl: https://www.unicode.org/reports/tr14
+  // text-autospace's script classes: ideographs and kana; Latin letters; digits
+  const IDEOGRAPH = /[\u2E80-\u2FFF\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/
+  const LATIN_ALPHA = /[A-Za-z\u00C0-\u024F]/
+  const DIGIT = /[0-9]/
   const BREAK_AFTER_CHARS = new RegExp(`${lineBreakingWhiteSpace}|[\\-\\u007C\\u00AD\\u2010\\u2012-\\u2014\\u2027\\u2056\\u2E17\\u2E40]`)
 
   /**
-   * Split font runs at sizeRanges boundaries so every resulting run has a single
-   * effective fontSize throughout. Runs that span no boundary are returned unchanged.
+   * Split font runs at sizeRanges / letterSpacingRanges boundaries so every resulting run has a
+   * single effective fontSize and letterSpacing throughout (undefined: the global value).
+   * Runs that span no boundary are returned unchanged.
    */
-  function splitRunsAtSizeBoundaries(runs, sizeRanges) {
-    const boundaries = Object.keys(sizeRanges).map(Number).sort((a, b) => a - b)
-    const splitRuns = []
-    for (const run of runs) {
-      let start = run.start
-      // Find the effective font size at the start of this run
-      let currentFontSize
-      for (const b of boundaries) {
-        if (b <= start) currentFontSize = sizeRanges[b]
+  function splitRunsAtStyleBoundaries(runs, sizeRanges, letterSpacingRanges) {
+    const sorted = ranges => ranges ? Object.keys(ranges).map(Number).sort((a, b) => a - b) : []
+    const sizeStarts = sorted(sizeRanges), spacingStarts = sorted(letterSpacingRanges)
+    const boundaries = [...new Set(sizeStarts.concat(spacingStarts))].sort((a, b) => a - b)
+    const valueAt = (ranges, starts, i) => {
+      let v
+      for (const b of starts) {
+        if (b <= i) v = ranges[b]
         else break
       }
+      return v
+    }
+    const run = (start, end, fontObj) => ({
+      start, end, fontObj,
+      fontSize: valueAt(sizeRanges, sizeStarts, start),
+      letterSpacing: valueAt(letterSpacingRanges, spacingStarts, start)
+    })
+    const splitRuns = []
+    for (const { start: runStart, end, fontObj } of runs) {
+      let start = runStart
       for (const boundary of boundaries) {
-        if (boundary > start && boundary <= run.end) {
-          splitRuns.push({ start, end: boundary - 1, fontObj: run.fontObj, fontSize: currentFontSize })
+        if (boundary > start && boundary <= end) {
+          splitRuns.push(run(start, boundary - 1, fontObj))
           start = boundary
-          currentFontSize = sizeRanges[boundary]
         }
       }
-      splitRuns.push({ start, end: run.end, fontObj: run.fontObj, fontSize: currentFontSize })
+      splitRuns.push(run(start, end, fontObj))
     }
     return splitRuns
   }
@@ -140,8 +170,8 @@ export function createTypesetter(resolveFonts, bidi) {
    * Load and parse all the necessary fonts to render a given string of text, then group
    * them into consecutive runs of characters sharing a font.
    */
-  function calculateFontRuns({text, lang, fonts, style, weight, preResolvedFonts, unicodeFontsURL, styleRanges}, onDone) {
-    const onResolved = ({chars, fonts: parsedFonts}) => {
+  function calculateFontRuns({text, lang, fonts, style, weight, preResolvedFonts, unicodeFontsURL, woff2DecoderURL, styleRanges}, onDone) {
+    const onResolved = ({chars, fonts: parsedFonts, failed}) => {
       let curRun, prevVal;
       const runs = []
       for (let i = 0; i < chars.length; i++) {
@@ -152,7 +182,7 @@ export function createTypesetter(resolveFonts, bidi) {
           curRun.end = i;
         }
       }
-      onDone(runs);
+      onDone(runs, failed);
     }
     if (preResolvedFonts) {
       onResolved(preResolvedFonts)
@@ -160,7 +190,7 @@ export function createTypesetter(resolveFonts, bidi) {
       resolveFonts(
         text,
         onResolved,
-        { lang, fonts, style, weight, styleRanges, unicodeFontsURL }
+        { lang, fonts, style, weight, styleRanges, unicodeFontsURL, woff2DecoderURL }
       )
     }
   }
@@ -188,17 +218,24 @@ export function createTypesetter(resolveFonts, bidi) {
       textIndent=0,
       whiteSpace='normal',
       overflowWrap='normal',
+      wordSpacing=0,
+      textAlignLast='auto',
+      textAutospace='',
+      lineBreaks=null,
       anchorX = 0,
       anchorY = 0,
       metricsOnly=false,
       unicodeFontsURL,
+      woff2DecoderURL,
       preResolvedFonts=null,
       includeCaretPositions=false,
       chunkedBoundsSize=8192,
       colorRanges=null,
       styleRanges=null,
       sizeRanges=null,
-      valignRanges=null
+      letterSpacingRanges=null,
+      valignRanges=null,
+      inlineBoxes=null
     },
     callback
   ) {
@@ -217,6 +254,7 @@ export function createTypesetter(resolveFonts, bidi) {
     maxWidth = +maxWidth
     lineHeight = lineHeight || 'normal'
     textIndent = +textIndent
+    wordSpacing = +wordSpacing || 0
 
     calculateFontRuns({
       text,
@@ -225,9 +263,10 @@ export function createTypesetter(resolveFonts, bidi) {
       weight: fontWeight,
       fonts: typeof font === 'string' ? [{src: font}] : font,
       unicodeFontsURL,
+      woff2DecoderURL,
       preResolvedFonts,
       styleRanges
-    }, runs => {
+    }, (runs, failedFonts) => {
       timings.fontLoad = now() - mainStart
       const hasMaxWidth = isFinite(maxWidth)
       let glyphIds = null
@@ -242,6 +281,12 @@ export function createTypesetter(resolveFonts, bidi) {
       let maxLineWidth = 0
       let renderableGlyphCount = 0
       let canWrap = whiteSpace !== 'nowrap'
+      // The lines' start indices as the host laid them out (e.g. a browser's own breaks, for
+      // text-wrap: balance / pretty, line-break, hyphenless CJK): break there, and nowhere else
+      const forcedBreaks = lineBreaks && lineBreaks.length ? new Set(lineBreaks) : null
+      // CSS text-autospace: an eighth of an em between ideographs and Latin letters / digits
+      const autospaceAlpha = /ideograph-alpha|normal|auto/.test(textAutospace)
+      const autospaceNumeric = /ideograph-numeric|normal|auto/.test(textAutospace)
       // Keyed by fontObj when no sizeRanges, or by 'fontSrc:effectiveFontSize' when sizeRanges
       // is active so the same font used at different sizes gets distinct scaled fontData entries.
       const metricsByFont = new Map()
@@ -267,16 +312,57 @@ export function createTypesetter(resolveFonts, bidi) {
         }
       }
 
-      // Sub-divide font runs at sizeRanges boundaries so every run has a single
-      // effectiveFontSize throughout its forEachGlyph call.
-      const layoutRuns = sizeRanges ? splitRunsAtSizeBoundaries(runs, sizeRanges) : runs
+      // Inline boxes, per character (prefix sums over the text):
+      // - spaceTotal[i]: all space up to and including character i, so a glyph is shifted by the
+      //   space since its run's start and owns the space since the previous glyph (a ligature can
+      //   swallow a character with its own space)
+      // - lineStartSpace[i]: a line starting at character i inside a clone box starts with its
+      //   `before` (the box's own start is in spaceTotal)
+      // - lineEndSpace[i]: a line ending after character i ends with each box's `after` — every
+      //   clone box around it, and a box ending at it (so the decoration fits the line, and counts
+      //   in its width for alignment)
+      let spaceTotal = null, lineStartSpace = null, lineEndSpace = null
+      if (inlineBoxes && inlineBoxes.length) {
+        const n = text.length
+        spaceTotal = new Float32Array(n + 1)
+        lineStartSpace = new Float32Array(n + 1)
+        lineEndSpace = new Float32Array(n + 1)
+        for (const { start, end, before = 0, after = 0, clone } of inlineBoxes) {
+          if (!(start < end) || start >= n) continue
+          spaceTotal[start] += before
+          spaceTotal[end] += after
+          if (clone) {
+            lineStartSpace[start + 1] += before
+            lineStartSpace[end] -= before
+            lineEndSpace[start] += after
+            lineEndSpace[end] -= after
+          } else {
+            lineEndSpace[end - 1] += after
+            lineEndSpace[end] -= after
+          }
+        }
+        for (let i = 1; i <= n; i++) {
+          spaceTotal[i] += spaceTotal[i - 1]
+          lineStartSpace[i] += lineStartSpace[i - 1]
+          lineEndSpace[i] += lineEndSpace[i - 1]
+        }
+      }
+
+      // Sub-divide font runs at sizeRanges / letterSpacingRanges boundaries so every run has a
+      // single effectiveFontSize and letter spacing throughout its forEachGlyph call.
+      const layoutRuns = sizeRanges || letterSpacingRanges ? splitRunsAtStyleBoundaries(runs, sizeRanges, letterSpacingRanges) : runs
       layoutRuns.forEach(run => {
         const { fontObj } = run
         const { ascender, descender, unitsPerEm, lineGap, capHeight, xHeight } = fontObj
 
-        const effectiveFontSize = run.fontSize || fontSize
+        // A face's size-adjust (CSS @font-face) renders it, metrics included, at a scaled size;
+        // a numeric line-height and the letter spacing stay relative to the text's own size
+        const sizeAdjust = fontObj.sizeAdjust || 1
+        const runFontSize = run.fontSize || fontSize
+        const effectiveFontSize = runFontSize * sizeAdjust
+        const runLetterSpacing = (run.letterSpacing != null ? +run.letterSpacing : letterSpacing) / sizeAdjust
 
-        const metricsCacheKey = sizeRanges ? `${fontObj.src}:${effectiveFontSize}` : fontObj
+        const metricsCacheKey = sizeRanges ? `${fontObj.src}:${effectiveFontSize}:${fontObj.metricsKey || ''}` : fontObj
         let fontData = metricsByFont.get(metricsCacheKey)
         if (!fontData) {
           // Find conversion between native font units and effectiveFontSize units
@@ -285,7 +371,7 @@ export function createTypesetter(resolveFonts, bidi) {
           // Determine appropriate value for 'normal' line height based on the font's actual metrics
           // This does not guarantee individual glyphs won't exceed the line height, e.g. Roboto; should we use yMin/Max instead?
           const calcLineHeight = lineHeight === 'normal' ?
-            (ascender - descender + lineGap) * fontSizeMult : lineHeight * effectiveFontSize
+            (ascender - descender + lineGap) * fontSizeMult : lineHeight * runFontSize
 
           // Determine line height and leading adjustments
           const halfLeading = (calcLineHeight - (ascender - descender) * fontSizeMult) / 2
@@ -314,9 +400,33 @@ export function createTypesetter(resolveFonts, bidi) {
 
         const runText = text.slice(run.start, run.end + 1)
         let prevGlyphX, prevGlyphObj
-        fontObj.forEachGlyph(runText, effectiveFontSize, letterSpacing, (glyphObj, glyphX, glyphY, charIndex) => {
+        // Extra space added so far in this run: word-spacing after each space, text-autospace
+        // between scripts (in the run's own font size, like letterSpacing)
+        let extraX = 0
+        const wordSpace = wordSpacing * runFontSize, autospaceGap = 0.125 * runFontSize
+        const runSpaceBase = spaceTotal && run.start > 0 ? spaceTotal[run.start - 1] : 0
+        let prevSpace = runSpaceBase
+        fontObj.forEachGlyph(runText, effectiveFontSize, runLetterSpacing, (glyphObj, glyphX, glyphY, charIndex) => {
           glyphX += prevRunEndX
           charIndex += run.start
+          if (autospaceAlpha || autospaceNumeric) {
+            const a = text.charAt(charIndex - 1), b = text.charAt(charIndex)
+            if (a && b && (IDEOGRAPH.test(a) !== IDEOGRAPH.test(b))) {
+              const other = IDEOGRAPH.test(a) ? b : a
+              if ((autospaceAlpha && LATIN_ALPHA.test(other)) || (autospaceNumeric && DIGIT.test(other))) extraX += autospaceGap
+            }
+          }
+          glyphX += extraX
+          // Inline box space before this glyph: the run's total so far shifts it, and a line
+          // starting at it keeps its own part (a box's start wraps with its text) plus the start
+          // of each clone box it's inside
+          let lineStart = 0, lineEnd = 0
+          if (spaceTotal) {
+            lineStart = spaceTotal[charIndex] - prevSpace + lineStartSpace[charIndex]
+            lineEnd = lineEndSpace[charIndex]
+            prevSpace = spaceTotal[charIndex]
+            glyphX += prevSpace - runSpaceBase
+          }
           prevGlyphX = glyphX
           prevGlyphObj = glyphObj
           const char = text.charAt(charIndex)
@@ -334,25 +444,33 @@ export function createTypesetter(resolveFonts, bidi) {
             renderableGlyphCount++
           }
 
+          // The host's own line start: a soft wrap here
+          if (forcedBreaks && curLineCount && forcedBreaks.has(charIndex)) {
+            currentLine.isSoftWrapped = true
+            currentLine = new TextLine()
+            lines.push(currentLine)
+            lineXOffset = lineStart - glyphX
+            maxLineWidth = hasMaxWidth ? maxWidth : maxLineWidth
+          }
           // If a non-whitespace character overflows the max width, we need to soft-wrap
-          if (canWrap && hasMaxWidth && !glyphObj.isWhitespace && glyphX + glyphWidth + lineXOffset > maxWidth && curLineCount) {
+          else if (canWrap && !forcedBreaks && hasMaxWidth && !glyphObj.isWhitespace && glyphX + glyphWidth + lineEnd + lineXOffset > maxWidth && curLineCount) {
             // If it's the first char after a whitespace, start a new line
             if (currentLine.glyphAt(curLineCount - 1).glyphObj.canBreakAfter) {
               nextLine = new TextLine()
-              lineXOffset = -glyphX
+              lineXOffset = lineStart - glyphX
             } else {
               // Back up looking for a whitespace character to wrap at
               for (let i = curLineCount; i--;) {
                 // If we got the start of the line there's no soft break point; make hard break if overflowWrap='break-word'
                 if (i === 0 && overflowWrap === 'break-word') {
                   nextLine = new TextLine()
-                  lineXOffset = -glyphX
+                  lineXOffset = lineStart - glyphX
                   break
                 }
                 // Found a soft break point; move all chars since it to a new line
                 else if (currentLine.glyphAt(i).glyphObj.canBreakAfter) {
                   nextLine = currentLine.splitAt(i + 1)
-                  const adjustX = nextLine.glyphAt(0).x
+                  const adjustX = nextLine.glyphAt(0).x - nextLine.glyphAt(0).space
                   lineXOffset -= adjustX
                   for (let j = nextLine.count; j--;) {
                     nextLine.glyphAt(j).x -= adjustX
@@ -377,16 +495,19 @@ export function createTypesetter(resolveFonts, bidi) {
           fly.width = glyphWidth
           fly.charIndex = charIndex
           fly.fontData = fontData
+          fly.space = lineStart
+          if (wordSpace && (char === ' ' || char === '\u00A0')) extraX += wordSpace
 
           // Handle hard line breaks
           if (char === '\n') {
             currentLine = new TextLine()
             lines.push(currentLine)
-            lineXOffset = -(glyphX + glyphWidth + (letterSpacing * effectiveFontSize)) + textIndent
+            lineXOffset = -(glyphX + glyphWidth + (runLetterSpacing * effectiveFontSize)) + textIndent
+              + (lineStartSpace ? lineStartSpace[charIndex + 1] : 0)
           }
-        })
+        }, lang)
         // At the end of a run we must capture the x position as the starting point for the next run
-        prevRunEndX = prevGlyphX + prevGlyphObj.advanceWidth * fontSizeMult + letterSpacing * effectiveFontSize
+        prevRunEndX = prevGlyphX + prevGlyphObj.advanceWidth * fontSizeMult + runLetterSpacing * effectiveFontSize
       })
 
       // Calculate width/height/baseline of each line (excluding trailing whitespace) and maximum block width
@@ -397,7 +518,7 @@ export function createTypesetter(resolveFonts, bidi) {
           const glyphInfo = line.glyphAt(i)
           // omit trailing whitespace from width calculation
           if (isTrailingWhitespace && !glyphInfo.glyphObj.isWhitespace) {
-            line.width = glyphInfo.x + glyphInfo.width
+            line.width = glyphInfo.x + glyphInfo.width + (lineEndSpace ? lineEndSpace[glyphInfo.charIndex] : 0)
             if (line.width > maxLineWidth) {
               maxLineWidth = line.width
             }
@@ -475,7 +596,7 @@ export function createTypesetter(resolveFonts, bidi) {
         if (colorRanges) {
           glyphColors = new Uint8Array(renderableGlyphCount * 3)
         }
-        if (sizeRanges) {
+        if (sizeRanges || runs.some(r => r.fontObj.sizeAdjust)) {
           glyphFontSizeMultipliers = new Float32Array(renderableGlyphCount)
         }
         let renderableGlyphIndex = 0
@@ -497,11 +618,14 @@ export function createTypesetter(resolveFonts, bidi) {
             // Apply horizontal alignment adjustments
             let lineXOffset = 0
             let justifyAdjust = 0
-            if (textAlign === 'center') {
+            // A paragraph's last line (not soft-wrapped) takes text-align-last, when set
+            const lastAlign = !line.isSoftWrapped && textAlignLast && textAlignLast !== 'auto' ? textAlignLast : null
+            const align = lastAlign || textAlign
+            if (align === 'center') {
               lineXOffset = (maxLineWidth - lineWidth) / 2
-            } else if (textAlign === 'right') {
+            } else if (align === 'right') {
               lineXOffset = maxLineWidth - lineWidth
-            } else if (textAlign === 'justify' && line.isSoftWrapped) {
+            } else if (align === 'justify' && (line.isSoftWrapped || lastAlign)) {
               // count non-trailing whitespace characters, and we'll adjust the offsets per character in the next loop
               let whitespaceCount = 0
               for (let i = lineGlyphCount - trailingWhitespaceCount; i--;) {
@@ -509,7 +633,7 @@ export function createTypesetter(resolveFonts, bidi) {
                   whitespaceCount++
                 }
               }
-              justifyAdjust = (maxLineWidth - lineWidth) / whitespaceCount
+              justifyAdjust = whitespaceCount ? (maxLineWidth - lineWidth) / whitespaceCount : 0
             }
             if (justifyAdjust || lineXOffset) {
               let justifyOffset = 0
@@ -568,7 +692,7 @@ export function createTypesetter(resolveFonts, bidi) {
               if (rtl) {
                 const mirrored = bidi.getMirroredCharacter(text[glyphInfo.charIndex])
                 if (mirrored) {
-                  glyphInfo.fontData.fontObj.forEachGlyph(mirrored, 0, 0, setGlyphObj)
+                  glyphInfo.fontData.fontObj.forEachGlyph(mirrored, 0, 0, setGlyphObj, lang)
                 }
               }
 
@@ -691,6 +815,7 @@ export function createTypesetter(resolveFonts, bidi) {
         glyphPositions, //x,y of each glyph's origin in layout
         glyphData, //dict holding data about each glyph appearing in the text
         fontData, //data about each font used in the text
+        failedFonts, //URLs of font stack entries skipped because they failed to load or parse
         caretPositions, //startX,endX,bottomY caret positions for each char
         // caretHeight, //height of cursor from bottom to top - todo per glyph?
         glyphColors, //color for each glyph, if color ranges supplied
@@ -756,7 +881,7 @@ export function createTypesetter(resolveFonts, bidi) {
   function TextLine() {
     this.data = []
   }
-  const textLineProps = ['glyphObj', 'x', 'y', 'width', 'charIndex', 'fontData']
+  const textLineProps = ['glyphObj', 'x', 'y', 'width', 'charIndex', 'fontData', 'space']
   TextLine.prototype = {
     width: 0,
     lineHeight: 0,

@@ -10,7 +10,7 @@ import {
 } from 'three'
 import { GlyphsGeometry } from './GlyphsGeometry.js'
 import { createTextDerivedMaterial } from './TextDerivedMaterial.js'
-import { getTextRenderInfo } from './TextBuilder.js'
+import { getTextRenderInfo, uploadSDFTextureRows } from './TextBuilder.js'
 
 
 const defaultMaterial = /*#__PURE__*/ new MeshBasicMaterial({
@@ -65,6 +65,10 @@ const SYNCABLE_PROPS = [
   'direction',
   'textAlign',
   'textIndent',
+  'wordSpacing',
+  'textAlignLast',
+  'textAutospace',
+  'lineBreaks',
   'whiteSpace',
   'anchorX',
   'anchorY',
@@ -139,9 +143,20 @@ class Text extends Mesh {
     this.direction = 'auto'
 
     /**
-     * @member {string|null} font
-     * URL of a custom font to be used. Font files can be in .ttf, .otf, or .woff (not .woff2) formats.
-     * Defaults to Noto Sans.
+     * @member {string|Array<string|{src:string|Array<string>, unicodeRange?:string|Array<Array<number>>, variations?:Object<string, number>, features?:Object<string, number>}>|null} font
+     * URL of a custom font to be used. Font files can be in .ttf, .otf, or .woff formats, and .woff2 with `configureTextBuilder({ woff2DecoderURL })`.
+     * Can also be a font stack in priority order: the first entry covering a character (within its
+     * optional CSS-syntax `unicodeRange`) renders it; fonts that fail to load are skipped. An entry's
+     * `src` can list one font at several URLs, tried in order until one loads (like a CSS @font-face
+     * `src` list); the later URLs aren't loaded when the font lacks a character.
+     * An entry's `variations` renders a variable font at those axis values, like CSS
+     * `font-variation-settings` (e.g. `{wght: 650, wdth: 80}`); axes the font lacks are ignored.
+     * An entry's `features` turns OpenType features on or off over the defaults, like CSS
+     * `font-feature-settings` (e.g. `{liga: 0, smcp: 1, salt: 2}`). Text is shaped with the
+     * features browsers apply by default (ccmp, locl, rlig, liga, clig, calt, kern, mark, …),
+     * for its script and its `lang`. An entry's `metrics` applies CSS @font-face metric descriptors:
+     * `{sizeAdjust, ascent, descent, lineGap}` (a factor, and fractions of the font size).
+     * `styleRanges[].font` accepts the same forms. Defaults to Noto Sans.
      */
     this.font = null //will use default from TextBuilder
 
@@ -214,6 +229,32 @@ class Text extends Mesh {
     this.textIndent = 0
 
     /**
+     * @member {number} wordSpacing
+     * Extra space after each space character, as a proportion of the fontSize (CSS word-spacing).
+     */
+    this.wordSpacing = 0
+
+    /**
+     * @member {string} textAlignLast
+     * Alignment of each paragraph's last line ('auto' follows textAlign), as CSS text-align-last.
+     */
+    this.textAlignLast = 'auto'
+
+    /**
+     * @member {string} textAutospace
+     * CSS text-autospace: 'normal' (or 'ideograph-alpha' / 'ideograph-numeric') adds an eighth of
+     * an em between ideographs and Latin letters / digits. '' adds none.
+     */
+    this.textAutospace = ''
+
+    /**
+     * @member {number[]|null} lineBreaks
+     * Start indices of the lines as laid out elsewhere (a browser's own breaks): the text wraps
+     * there and nowhere else. Null wraps by maxWidth.
+     */
+    this.lineBreaks = null
+
+    /**
      * @member {string} whiteSpace
      * Defines whether text should wrap when a line reaches the `maxWidth`. Can
      * be either `'normal'` (the default), to allow wrapping according to the `overflowWrap` property,
@@ -250,8 +291,8 @@ class Text extends Mesh {
      * @member {object|null} styleRanges
      * Enables rich-text rendering: keys are starting character indices; values are style objects
      * applied from that index until the next key override. Supported style properties: `font`
-     * (URL string), `color` (hex/Color/string), `size` (world-unit font size), `valign` (numeric
-     * world-unit Y offset from baseline). Set any property to `null` to
+     * (URL string), `color` (hex/Color/string), `size` (world-unit font size), `letterSpacing` (em,
+     * like `letterSpacing`), `valign` (numeric world-unit Y offset from baseline). Set any property to `null` to
      * reset it to the text-level default at that character index.
      */
     this.styleRanges = null
@@ -429,6 +470,10 @@ class Text extends Mesh {
           direction: this.direction || 'auto',
           textAlign: this.textAlign,
           textIndent: this.textIndent,
+          wordSpacing: this.wordSpacing,
+          textAlignLast: this.textAlignLast,
+          textAutospace: this.textAutospace,
+          lineBreaks: this.lineBreaks,
           whiteSpace: this.whiteSpace,
           overflowWrap: this.overflowWrap,
           anchorX: this.anchorX,
@@ -481,6 +526,8 @@ class Text extends Mesh {
    */
   onBeforeRender(renderer, scene, camera, geometry, material, group) {
     this.sync()
+    // New glyphs from a sync: their atlas rows go to the GPU before this draw
+    if (this._textRenderInfo) uploadSDFTextureRows(renderer, this._textRenderInfo.sdfTexture)
 
     // This may not always be a text material, e.g. if there's a scene.overrideMaterial present
     if (material.isTroikaTextMaterial) {

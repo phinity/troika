@@ -3,7 +3,11 @@ import unicodeFontResolverClientFactory from "../libs/unicode-font-resolver-clie
 import { defineWorkerModule } from "troika-worker-utils";
 
 /**
- * @typedef {string | {src:string, label?:string, unicodeRange?:string, lang?:string}} UserFont
+ * @typedef {string | {src:string|Array<string>, label?:string, unicodeRange?:string, lang?:string, variations?:Object<string, number>, features?:Object<string, number>}} UserFont
+ * `src`: a URL, or one font at several URLs tried in order until one loads (like a CSS @font-face src list)
+ * `variations`: a variable font's axis values, e.g. `{wght: 650, wdth: 80}` (see ParsedFont.withVariations)
+ * `features`: OpenType features over the defaults, e.g. `{liga: 0, ss01: 1}` (see ParsedFont.withFeatures)
+ * `metrics`: CSS @font-face size-adjust / ascent / descent / line-gap overrides (see ParsedFont.withMetrics)
  * @typedef {{[start]: {font: UserFont, color: number|string}}} UserStyle
  */
 
@@ -14,12 +18,14 @@ import { defineWorkerModule } from "troika-worker-utils";
  * @property {'normal'|'italic'} [style]
  * @property {'normal'|'bold'|number} [style]
  * @property {string} [unicodeFontsURL]
+ * @property {string|Array<string>} [woff2DecoderURL] - see configureTextBuilder
  */
 
 /**
  * @typedef {Object} FontResolverResult
  * @property {Uint8Array} chars
  * @property {Array<ParsedFont & {src:string}>} fonts
+ * @property {Array<string>} failed - URLs of stack entries skipped because they failed to load or parse
  */
 
 /**
@@ -37,7 +43,9 @@ import { defineWorkerModule } from "troika-worker-utils";
  */
 export function createFontResolver(fontParser, unicodeFontResolverClient) {
   /**
-   * @type {Record<string, ParsedFont>}
+   * Parsed fonts by URL; `false` marks a font that failed to load or parse, so font stacks
+   * skip it instead of waiting on it forever.
+   * @type {Record<string, ParsedFont|false>}
    */
   const parsedFonts = Object.create(null)
 
@@ -47,11 +55,71 @@ export function createFontResolver(fontParser, unicodeFontResolverClient) {
   const loadingFonts = Object.create(null)
 
   /**
-   * Load a given font url
+   * WOFF2 decoders by script URL(s) (see configureTextBuilder's woff2DecoderURL): a classic script,
+   * loaded the first time a WOFF2 file is parsed, that defines `self.TroikaWOFF2Decoder`, a
+   * function taking the WOFF2 bytes (Uint8Array) and returning the font's TTF/OTF bytes
+   * (Uint8Array or ArrayBuffer, or a Promise of one).
+   * @type {Record<string, Promise<function>>}
    */
-  function doLoadFont(url, callback) {
+  const woff2Decoders = Object.create(null)
+
+  // One URL, or a list tried in order until one loads.
+  function loadWoff2Decoder(urls, i, resolve, reject) {
+    const url = urls[i]
+    const next = err => i + 1 < urls.length ? loadWoff2Decoder(urls, i + 1, resolve, reject) : reject(err)
+    const done = () => typeof self.TroikaWOFF2Decoder === 'function'
+      ? resolve(self.TroikaWOFF2Decoder)
+      : next(new Error(`${url} did not define self.TroikaWOFF2Decoder`))
+    if (typeof importScripts === 'function') { // in the worker
+      try {
+        importScripts(url)
+      } catch (err) {
+        return next(err)
+      }
+      done()
+    } else {
+      const script = document.createElement('script')
+      script.onload = done
+      script.onerror = () => next(new Error(`Failure loading ${url}`))
+      script.src = url
+      document.head.appendChild(script)
+    }
+  }
+
+  function decodeWoff2(buffer, decoderURL) {
+    const urls = [].concat(decoderURL)
+    const key = urls.join(' ')
+    const decoder = woff2Decoders[key] || (woff2Decoders[key] = new Promise((resolve, reject) =>
+      loadWoff2Decoder(urls, 0, resolve, reject)
+    ))
+    return decoder
+      .then(decode => decode(new Uint8Array(buffer)))
+      .then(out => out instanceof ArrayBuffer ? out : out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength))
+  }
+
+  /**
+   * Load a given font url. The callback receives the parsed font, or null on failure.
+   */
+  function doLoadFont(url, callback, woff2DecoderURL) {
+    let done = false
     const onError = err => {
       console.error(`Failure loading font ${url}`, err)
+      if (!done) {
+        done = true
+        callback(null)
+      }
+    }
+    const parse = buffer => {
+      let fontObj
+      try {
+        fontObj = fontParser(buffer)
+        fontObj.src = url;
+      } catch (e) {
+        onError(e)
+        return
+      }
+      done = true
+      callback(fontObj)
     }
     try {
       const request = new XMLHttpRequest()
@@ -62,12 +130,11 @@ export function createFontResolver(fontParser, unicodeFontResolverClient) {
           onError(new Error(request.statusText))
         }
         else if (request.status > 0) {
-          try {
-            const fontObj = fontParser(request.response)
-            fontObj.src = url;
-            callback(fontObj)
-          } catch (e) {
-            onError(e)
+          const buffer = request.response
+          if (woff2DecoderURL && buffer.byteLength > 4 && new DataView(buffer).getUint32(0) === 0x774F4632) { // 'wOF2'
+            decodeWoff2(buffer, woff2DecoderURL).then(parse, onError)
+          } else {
+            parse(buffer)
           }
         }
       }
@@ -83,22 +150,23 @@ export function createFontResolver(fontParser, unicodeFontResolverClient) {
    * Load a given font url if needed, invoking a callback when it's loaded. If already
    * loaded, the callback will be called synchronously.
    * @param {string} fontUrl
-   * @param {(font: ParsedFont) => void} callback
+   * @param {(font: ParsedFont|false) => void} callback - `false` if the font failed
+   * @param {string} [woff2DecoderURL]
    */
-  function loadFont(fontUrl, callback) {
+  function loadFont(fontUrl, callback, woff2DecoderURL) {
     let font = parsedFonts[fontUrl]
-    if (font) {
+    if (font !== undefined) {
       callback(font)
     } else if (loadingFonts[fontUrl]) {
       loadingFonts[fontUrl].push(callback)
     } else {
       loadingFonts[fontUrl] = [callback]
       doLoadFont(fontUrl, fontObj => {
-        fontObj.src = fontUrl
-        parsedFonts[fontUrl] = fontObj
-        loadingFonts[fontUrl].forEach(cb => cb(fontObj))
+        const result = parsedFonts[fontUrl] = fontObj || false
+        const callbacks = loadingFonts[fontUrl]
         delete loadingFonts[fontUrl];
-      })
+        callbacks.forEach(cb => cb(result))
+      }, woff2DecoderURL)
     }
   }
 
@@ -112,10 +180,13 @@ export function createFontResolver(fontParser, unicodeFontResolverClient) {
     style = 'normal',
     weight = 'normal',
     styleRanges,
-    unicodeFontsURL
+    unicodeFontsURL,
+    woff2DecoderURL
   } = {}) {
     const charResolutions = new Uint8Array(text.length);
     const fontResolutions = [];
+    // Stack entries skipped because they failed to load or parse (reported as `failed`)
+    const failed = []
     if (!text.length) {
       allDone()
     }
@@ -131,104 +202,118 @@ export function createFontResolver(fontParser, unicodeFontResolverClient) {
     if (userFonts && !Array.isArray(userFonts)) {
       userFonts = [userFonts]
     }
-    userFonts = userFonts.slice()
-      // filter by language
-      .filter(def => !def.lang || def.lang.test(lang))
-      // switch order for easier iteration
-      .reverse()
+    userFonts = userFonts.filter(def => !def.lang || def.lang.test(lang))
+    // The default font stack in priority order: the first entry that covers a character
+    // (within its unicodeRange) renders it, like a CSS font-family / unicode-range stack.
+    // A configured system font (defaultFontURL) comes last, before the Noto fallbacks.
+    const defaultFonts = userFonts.filter(def => def.label === 'default')
+      .concat(userFonts.filter(def => def.label === 'system'))
+
     if (userFonts.length) {
-      const UNKNOWN = 0
       const RESOLVED = 1
       const NEEDS_FALLBACK = 2
-      let prevCharResult = UNKNOWN
+      let prevCharResult = 0
+      // styleRanges[].font stack active at the current index (null = default stack only).
+      // Carried across its run until the next styleRanges entry that sets `font`.
+      let styleFonts = null
+      // Whether the previous character resolved to the top entry of its stack; only then
+      // may the next character reuse that font without walking the stack (a lower entry
+      // must not win over a higher one that also covers the character).
+      let prevTop = false
+      let hitIndex = -1
 
-      ;(function resolveUserFonts (startIndex = 0) {
+      // First font in `stack` covering codePoint. Returns the font, null when none covers
+      // it, or undefined when a font must load first (resolution resumes at `i` once it
+      // has loaded or failed; failed fonts are skipped). An entry's `src` may list one font
+      // at several URLs, like a CSS @font-face src list: the first that loads is the font,
+      // and later URLs are never loaded for coverage.
+      const findInStack = (stack, codePoint, i) => {
+        for (let j = 0; j < stack.length; j++) {
+          const { src: srcs, unicodeRange, variations, features, metrics } = stack[j]
+          if (unicodeRange && !isCodeInRanges(codePoint, unicodeRange)) continue
+          const list = Array.isArray(srcs)
+          let src = srcs, fontObj = parsedFonts[src]
+          for (let k = 0; list && k < srcs.length; k++) {
+            fontObj = parsedFonts[src = srcs[k]]
+            if (fontObj !== false) break
+            if (failed.indexOf(src) < 0) failed.push(src)
+          }
+          if (fontObj === undefined) {
+            loadFont(src, () => resolveUserFonts(i), woff2DecoderURL)
+            return undefined
+          }
+          if (fontObj === false && !list && failed.indexOf(src) < 0) failed.push(src)
+          if (fontObj && fontObj.supportsCodePoint(codePoint)) {
+            hitIndex = j
+            let font = variations && fontObj.withVariations ? fontObj.withVariations(variations) : fontObj
+            if (features && font.withFeatures) font = font.withFeatures(features)
+            return metrics && font.withMetrics ? font.withMetrics(metrics) : font
+          }
+        }
+        return null
+      }
+
+      const resolveUserFonts = (startIndex = 0) => {
         for (let i = startIndex, iLen = text.length; i < iLen; i++) {
           const codePoint = text.codePointAt(i)
-          // Carry previous character's result forward if:
-          // - it resolved to a font that also covers this character
-          // - this character is whitespace
-          // - there is no styleRanges[].font instruction for this character index
-          if (
-            (
-              (prevCharResult === RESOLVED && fontResolutions[charResolutions[i - 1]].supportsCodePoint(codePoint)) ||
-              (i > 0 && /\s/.test(text[i]))
-            ) &&
-            !(styleRanges && styleRanges[i] && !!styleRanges[i].font)
-          ) {
-            // Carry resolved font forward
-            charResolutions[i] = charResolutions[i - 1];
+          const styleAt = styleRanges && styleRanges[i]
+          const fontChange = !!styleAt && styleAt.font !== undefined
+          if (fontChange) {
+            styleFonts = !styleAt.font ? null
+              : typeof styleAt.font === 'string' ? [{ src: styleAt.font }]
+              : styleAt.font
+          }
+          const stack = styleFonts || defaultFonts
+          // Carry the previous character's font forward if this is whitespace (a space only
+          // when that font has one, as browsers fall back for it: an icon font's missing space
+          // would otherwise draw as a 1em .notdef), or if that font came from the top of the
+          // active stack and also covers this character.
+          const space = i > 0 && /\s/.test(text[i])
+          const prevFont = prevCharResult === RESOLVED && fontResolutions[charResolutions[i - 1]]
+          if (!fontChange && (
+            (space && (codePoint < 0x20 || !prevFont || prevFont.supportsCodePoint(codePoint))) ||
+            (prevCharResult === RESOLVED && prevTop && stack.length &&
+              (!stack[0].unicodeRange || isCodeInRanges(codePoint, stack[0].unicodeRange)) &&
+              fontResolutions[charResolutions[i - 1]].supportsCodePoint(codePoint))
+          )) {
+            charResolutions[i] = charResolutions[i - 1]
             if (prevCharResult === NEEDS_FALLBACK) {
               fallbackRanges[fallbackRanges.length - 1][1] = i
             }
           } else {
-            // Support styleRanges[].font at this index
-            let resolvedByStyleFont = false;
-            if ((!!styleRanges && !!styleRanges[i] && !!styleRanges[i].font)) {
-              const fontObj = parsedFonts[styleRanges[i].font];
-              if (!fontObj) {
-                loadFont(styleRanges[i].font, () => {
-                  resolveUserFonts(i);
-                });
-                return;
-              }
-              if (fontObj.supportsCodePoint(codePoint)) {
-                let fontIndex = fontIndices.get(fontObj);
-                if (typeof fontIndex !== 'number') {
-                  fontIndex = fontResolutions.length;
-                  fontResolutions.push(fontObj);
-                  fontIndices.set(fontObj, fontIndex);
-                }
-                // Set this character font index
-                charResolutions[i] = fontIndex;
-                prevCharResult = RESOLVED;
-                resolvedByStyleFont = true;
-              }
-              // if the styleRanges[].font doesn't cover this character, fall through to fallback
+            // styleRanges[].font stack first, then the default stack
+            let fontObj = null
+            let top = false
+            if (styleFonts) {
+              fontObj = findInStack(styleFonts, codePoint, i)
+              if (fontObj === undefined) return
+              top = !!fontObj && hitIndex === 0
             }
-            if (!resolvedByStyleFont) {
-              // Support fallback font
-              for (let j = charResolutions[i], jLen = userFonts.length; j <= jLen; j++) {
-                if (j === jLen) {
-                  // none of the user fonts matched; needs fallback
-                  const range = prevCharResult === NEEDS_FALLBACK ?
-                    fallbackRanges[(fallbackRanges.length || 1) - 1]:
-                    (fallbackRanges[fallbackRanges.length] = [i, i])
-                  range[1] = i;
-                  prevCharResult = NEEDS_FALLBACK;
-                } else {
-                  // Check each character to see if this userFont supports it
-                  charResolutions[i] = j;
-                  // Find default font
-                  const { src, unicodeRange } = userFonts.find(f => f.label === 'default');
-                  // Filter by optional explicit unicode ranges
-                  if (src && (!unicodeRange || isCodeInRanges(codePoint, unicodeRange))) {
-                    const fontObj = parsedFonts[src];
-                    // font not yet loaded, load it and resume
-                    if (!fontObj) {
-                      loadFont(src, () => {
-                        resolveUserFonts(i);
-                      });
-                      return;
-                    }
-                    // if the font actually contains a glyph for this char, lock it in
-                    if (fontObj.supportsCodePoint(codePoint)) {
-                      let fontIndex = fontIndices.get(fontObj);
-                      // Set new font index
-                      if (typeof fontIndex !== 'number') {
-                        fontIndex = fontResolutions.length;
-                        fontResolutions.push(fontObj);
-                        fontIndices.set(fontObj, fontIndex);
-                      }
-                      // set this character font index
-                      charResolutions[i] = fontIndex;
-                      prevCharResult = RESOLVED;
-                      break;
-                    }
-                  }
-                }
-              }
+            if (!fontObj) {
+              fontObj = findInStack(defaultFonts, codePoint, i)
+              if (fontObj === undefined) return
+              top = !!fontObj && !styleFonts && hitIndex === 0
             }
+            // A space no font in the stack has stays in the previous font (no fallback font load)
+            if (!fontObj && space && prevFont) fontObj = prevFont
+            if (fontObj) {
+              let fontIndex = fontIndices.get(fontObj)
+              if (typeof fontIndex !== 'number') {
+                fontIndex = fontResolutions.length
+                fontResolutions.push(fontObj)
+                fontIndices.set(fontObj, fontIndex)
+              }
+              charResolutions[i] = fontIndex
+              prevCharResult = RESOLVED
+            } else {
+              // none of the user fonts matched; needs fallback
+              const range = prevCharResult === NEEDS_FALLBACK ?
+                fallbackRanges[fallbackRanges.length - 1] :
+                (fallbackRanges[fallbackRanges.length] = [i, i])
+              range[1] = i
+              prevCharResult = NEEDS_FALLBACK
+            }
+            prevTop = top
           }
 
           if (codePoint > 0xffff && i + 1 < iLen) {
@@ -240,7 +325,8 @@ export function createFontResolver(fontParser, unicodeFontResolverClient) {
           }
         }
         resolveFallbacks();
-      })();
+      }
+      resolveUserFonts()
     } else {
       fallbackRanges.push([0, text.length - 1])
       resolveFallbacks();
@@ -273,7 +359,8 @@ export function createFontResolver(fontParser, unicodeFontResolverClient) {
           } else {
             fontUrls.forEach((url, i) => {
               loadFont(url, fontObj => {
-                fontResolutions[i + fontIndexOffset] = fontObj
+                // A failed fallback font renders its characters with the first resolved font
+                fontResolutions[i + fontIndexOffset] = fontObj || fontResolutions[0]
                 if (++loadedCount === fontUrls.length) {
                   allDone();
                 }
@@ -289,7 +376,8 @@ export function createFontResolver(fontParser, unicodeFontResolverClient) {
     function allDone() {
       callback({
         chars: charResolutions,
-        fonts: fontResolutions
+        fonts: fontResolutions,
+        failed
       })
     }
 
